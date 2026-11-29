@@ -10,17 +10,12 @@
 
 ## 安装
 
-### 方式一：从 GitHub 下载（现在就能用）
-
 1. 到本仓库的 **Releases** 页面下载最新的 `dsh-composer-progress-1.0.0.zip`
 2. 解压到一个固定目录，例如 `D:\dsh-plugins\dsh-composer-progress`
 3. 打开 DSH 的「插件管理」→ 从本地路径安装 → 填该目录的绝对路径
 4. 重载插件或重启 DSH
 
-### 方式二：从 npm（发布后可用）
 
-```bash
-dsh plugin --profile desktop add dsh-composer-progress
 ```
 
 ## 上报进度
