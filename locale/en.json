@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Task Progress",
+    "description": "Shows progress of long-running background tasks (downloads, transcription, batches) under the composer."
+  }
+}
