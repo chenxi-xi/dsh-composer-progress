@@ -195,26 +195,42 @@ export function apply(ctx, config) {
           activity = {
             ...activity,
             kind: 'tool-done',
-            title: '完成 ' + (activity.tool || '工具'),
             status: 'done',
             updatedAt: now,
           }
         }
-      } else if (type === 'request/header') {
-        activity = {
-          id: 'activity',
-          kind: 'context',
-          sessionId: sid,
-          title: '组装上下文并请求模型',
-          detail: '',
-          status: 'running',
-          done: 0,
-          total: 0,
-          startedAt: now,
-          updatedAt: now,
+      } else if (type === 'turn/start' || type === 'step/start' || type === 'request/header') {
+        // 工具正在运行时不要被「正在思考」盖掉：同一步里 step/start 可能晚于 tool/call 到达。
+        if (activity && activity.kind === 'tool') {
+          // 保持「调用 xxx」
+        } else if (!activity || activity.kind !== 'thinking') {
+          activity = {
+            id: 'activity',
+            kind: 'thinking',
+            sessionId: sid,
+            title: '正在思考',
+            detail: '',
+            status: 'running',
+            done: 0,
+            total: 0,
+            startedAt: now,
+            updatedAt: now,
+          }
         }
+      } else if (type === 'assistant/message') {
+        if (activity && activity.kind === 'thinking') {
+          activity = {
+            ...activity,
+            kind: 'thinking-done',
+            title: '思考',
+            status: 'done',
+            updatedAt: now,
+          }
+        }
+      } else if (type === 'turn/end') {
+        activity = null
       } else if (type === 'user/message') {
-        if (!activity || activity.kind === 'tool-done') activity = null
+        if (!activity || activity.kind === 'tool-done' || activity.kind === 'thinking-done') activity = null
       }
     } catch {
       // 活动跟踪失败不影响工具执行
@@ -228,8 +244,9 @@ export function apply(ctx, config) {
         path: cfg.prefix + '/state',
         handler: (req, res) => {
           const now = Date.now()
+          const activityTtl = activity && activity.status === 'done' ? 4000 : activityTtlMs
           const liveActivity =
-            cfg.showActivity && activity && now - activity.updatedAt <= activityTtlMs
+            cfg.showActivity && activity && now - activity.updatedAt <= activityTtl
               ? { ...activity, elapsedMs: Math.max(0, now - activity.startedAt) }
               : null
           sendJson(res, 200, { ok: true, ts: now, tasks: list(now), activity: liveActivity })
