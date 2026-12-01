@@ -3,10 +3,10 @@
  *
  * 数据来自 Host 的 /dsh-composer-progress/state，每 ~1 秒轮询一次；
  * 页面在后台时降到 3 秒。没有任务时显示一行「无任务」，不占多余高度。
- * 注册 id 必须等于 loader entry 名（dsh-composer-progress）。
+ * 注册 id 必须等于 loader entry 名（@local/dsh-composer-progress）。
  */
 window.__ModuleLoader__.load({
-  id: 'dsh-composer-progress',
+  id: '@local/dsh-composer-progress',
   factory: (require) => {
     const React = require('react')
     const h = React.createElement
