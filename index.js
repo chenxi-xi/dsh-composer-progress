@@ -245,6 +245,10 @@ export function apply(ctx, config) {
     return '调用 ' + name
   }
 
+  // 正在运行的调用集合（callId → { name, startedAt }）。
+  // 用集合而不是单个 activity：并发工具时只要还有一个在跑，就不该切回「正在思考」。
+  const runningTools = new Map()
+
   ctx.on('session/event', (session, event) => {
     try {
       const sid = sessionIdOf(session)
@@ -253,6 +257,8 @@ export function apply(ctx, config) {
       const now = Date.now()
       if (type === 'tool/call') {
         const name = String(data.name || '工具')
+        const callId = String(data.callId || '')
+        runningTools.set(callId || 'call-' + runningTools.size, { name, startedAt: now })
         activity = {
           id: 'activity',
           kind: 'tool',
@@ -265,23 +271,40 @@ export function apply(ctx, config) {
           total: 0,
           startedAt: now,
           updatedAt: now,
-          callId: String(data.callId || ''),
+          callId,
         }
       } else if (type === 'tool/result') {
         const message = data.message || {}
         const cid = String(message.callId || message.toolCallId || '')
-        if (activity && activity.kind === 'tool' && (!cid || activity.callId === cid)) {
+        if (cid) runningTools.delete(cid)
+        else runningTools.delete(activity && activity.callId ? activity.callId : '')
+        if (runningTools.size === 0) {
+          // 全部结束：短暂显示完成态（/state 里 done 只留 4 秒）。
+          if (activity && activity.kind === 'tool') {
+            activity = { ...activity, kind: 'tool-done', status: 'done', updatedAt: now }
+          }
+        } else {
+          // 还有并发调用在跑：显示最后一个仍在运行的工具。
+          const last = Array.from(runningTools.values()).pop()
           activity = {
-            ...activity,
-            kind: 'tool-done',
-            status: 'done',
+            id: 'activity',
+            kind: 'tool',
+            sessionId: sid,
+            tool: last.name,
+            title: titleOfTool(last.name),
+            detail: '',
+            status: 'running',
+            done: 0,
+            total: 0,
+            startedAt: last.startedAt,
             updatedAt: now,
+            callId: '',
           }
         }
       } else if (PHASE_BY_EVENT[type]) {
         const phase = PHASE_BY_EVENT[type]
-        // 工具运行中不要被后面的阶段盖掉：同一步里 step/start 可能晚于 tool/call 到达。
-        if (!(activity && activity.kind === 'tool')) {
+        // 有工具在跑时不要被后面的阶段盖掉：同一步里 step/start 可能晚于 tool/call 到达。
+        if (runningTools.size === 0) {
           activity = {
             id: 'activity',
             kind: phase.kind,
@@ -296,7 +319,7 @@ export function apply(ctx, config) {
           }
         }
       } else if (type === 'assistant/message') {
-        if (activity && activity.status === 'running' && activity.kind !== 'tool') {
+        if (runningTools.size === 0 && activity && activity.status === 'running') {
           activity = {
             ...activity,
             kind: 'thinking-done',
