@@ -17,7 +17,9 @@
  * 任务 10 分钟没更新会自动消失；完成的保留 8 秒给界面收尾。
  */
 
-export const inject = ['webServer']
+import { fileURLToPath } from 'node:url'
+
+export const inject = ['webServer', 'systemPrompt']
 
 const DEFAULTS = {
   /** 路由前缀。 */
@@ -86,6 +88,25 @@ function sendJson(res, code, body) {
   res.end(JSON.stringify(body))
 }
 
+/**
+ * 挡住浏览器里打开的任意网页：它们的请求一定带 Origin / Sec-Fetch-Site，
+ * 本地脚本（curl、PowerShell、node）通常两者都不带。
+ * 返回空串表示放行，否则是要回给调用方的拒绝原因。
+ */
+function crossSiteReason(req) {
+  const site = String((req.headers && req.headers['sec-fetch-site']) || '').toLowerCase()
+  if (site === 'cross-site') return 'cross-site request rejected'
+  const origin = String((req.headers && req.headers.origin) || '')
+  if (!origin || origin === 'null') return ''
+  try {
+    const host = new URL(origin).hostname.toLowerCase().replace(/^\[|\]$/g, '')
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return ''
+  } catch {
+    return 'malformed origin'
+  }
+  return 'cross-origin request rejected'
+}
+
 export function apply(ctx, config) {
   const cfg = { ...DEFAULTS, ...(config || {}) }
   const tasks = new Map()
@@ -94,6 +115,36 @@ export function apply(ctx, config) {
   /** 最近一步 agent 活动（tool/call、request/header 等），给界面画一条「正在…」的进度。 */
   let activity = null
   const activityTtlMs = Math.max(5_000, cfg.activityTtlSeconds * 1000)
+
+  // 告诉 AI 什么时候该用包装脚本上报进度。每轮注入一小段，命中缓存后几乎不花钱；
+  // 路径由插件自身位置推导，装到哪儿都对。
+  let wrapperPath = ''
+  try {
+    wrapperPath = fileURLToPath(new URL('./scripts/run-with-progress.ps1', import.meta.url))
+  } catch {
+    wrapperPath = ''
+  }
+  if (wrapperPath && ctx.systemPrompt && typeof ctx.systemPrompt.context === 'function') {
+    try {
+      ctx.effect(
+        () =>
+          ctx.systemPrompt.context({
+            name: 'task-progress:howto',
+            order: 900,
+            text: () =>
+              [
+                '【任务进度条】本机装了 dsh-composer-progress，状态栏能显示长任务进度。',
+                '跑预计超过十几秒的命令（下载、解压、编译、批量复制或转换）时，用下面这个包装器跑，命令输出里出现 `12/45` 或 `37%` 就会自动变成进度条：',
+                'powershell -NoProfile -ExecutionPolicy Bypass -File "' + wrapperPath + '" -TitleFile <UTF-8 标题文件> -Command "<原命令>"',
+                '中文标题先写进 UTF-8 临时文件再传 -TitleFile（直接传 -Title 会变成 ??）。几秒内结束的短命令不用套。',
+              ].join('\n'),
+          }),
+        'dsh-composer-progress: 用法提示注入',
+      )
+    } catch {
+      // 注入失败不影响进度条本身
+    }
+  }
 
   /** 丢掉过期任务，并压到 maxTasks 以内。 */
   function prune(now) {
@@ -166,6 +217,34 @@ export function apply(ctx, config) {
     return ''
   }
 
+  // 阶段表：会话事件 → 状态栏文案。以后新增阶段只在这里加一行，不用改判断逻辑。
+  const PHASE_BY_EVENT = {
+    'turn/start': { kind: 'context', title: '注入上下文' },
+    'step/start': { kind: 'thinking', title: '正在思考' },
+    'request/header': { kind: 'thinking', title: '正在思考' },
+  }
+
+  // 工具名 → 阶段文案。没命中就用「调用 xxx」，所以新增工具不需要改这里。
+  const TOOL_TITLES = [
+    [/^(pwsh|bash|shell|powershell|cmd|terminal|execute|run_code)$/i, '正在运行命令'],
+    [/^(read|read_file|read_image)$/i, '正在读取'],
+    [/^(write|write_file)$/i, '正在写入'],
+    [/^(edit|edit_file|multi_edit)$/i, '正在编辑'],
+    [/^(grep|glob|search)/i, '正在搜索'],
+    [/^(web_fetch|web_search)/i, '正在访问网页'],
+    [/^subagent/i, '正在协调'],
+    [/^video_/i, '正在处理视频'],
+    [/^office_/i, '正在处理文档'],
+    [/^meme/i, '正在找表情'],
+  ]
+
+  function titleOfTool(name) {
+    for (const [pattern, title] of TOOL_TITLES) {
+      if (pattern.test(name)) return title
+    }
+    return '调用 ' + name
+  }
+
   ctx.on('session/event', (session, event) => {
     try {
       const sid = sessionIdOf(session)
@@ -179,7 +258,7 @@ export function apply(ctx, config) {
           kind: 'tool',
           sessionId: sid,
           tool: name,
-          title: '调用 ' + name,
+          title: titleOfTool(name),
           detail: summarizeArguments(data.arguments),
           status: 'running',
           done: 0,
@@ -199,16 +278,15 @@ export function apply(ctx, config) {
             updatedAt: now,
           }
         }
-      } else if (type === 'turn/start' || type === 'step/start' || type === 'request/header') {
-        // 工具正在运行时不要被「正在思考」盖掉：同一步里 step/start 可能晚于 tool/call 到达。
-        if (activity && activity.kind === 'tool') {
-          // 保持「调用 xxx」
-        } else if (!activity || activity.kind !== 'thinking') {
+      } else if (PHASE_BY_EVENT[type]) {
+        const phase = PHASE_BY_EVENT[type]
+        // 工具运行中不要被后面的阶段盖掉：同一步里 step/start 可能晚于 tool/call 到达。
+        if (!(activity && activity.kind === 'tool')) {
           activity = {
             id: 'activity',
-            kind: 'thinking',
+            kind: phase.kind,
             sessionId: sid,
-            title: '正在思考',
+            title: phase.title,
             detail: '',
             status: 'running',
             done: 0,
@@ -218,11 +296,11 @@ export function apply(ctx, config) {
           }
         }
       } else if (type === 'assistant/message') {
-        if (activity && activity.kind === 'thinking') {
+        if (activity && activity.status === 'running' && activity.kind !== 'tool') {
           activity = {
             ...activity,
             kind: 'thinking-done',
-            title: '思考',
+            title: '已完成分析',
             status: 'done',
             updatedAt: now,
           }
@@ -230,7 +308,7 @@ export function apply(ctx, config) {
       } else if (type === 'turn/end') {
         activity = null
       } else if (type === 'user/message') {
-        if (!activity || activity.kind === 'tool-done' || activity.kind === 'thinking-done') activity = null
+        if (!activity || activity.status === 'done') activity = null
       }
     } catch {
       // 活动跟踪失败不影响工具执行
@@ -243,6 +321,11 @@ export function apply(ctx, config) {
         kind: 'exact',
         path: cfg.prefix + '/state',
         handler: (req, res) => {
+          const rejected = crossSiteReason(req)
+          if (rejected) {
+            sendJson(res, 403, { ok: false, error: rejected })
+            return
+          }
           const now = Date.now()
           const activityTtl = activity && activity.status === 'done' ? 4000 : activityTtlMs
           const liveActivity =
@@ -261,6 +344,11 @@ export function apply(ctx, config) {
         kind: 'exact',
         path: cfg.prefix + '/report',
         handler: async (req, res) => {
+          const rejected = crossSiteReason(req)
+          if (rejected) {
+            sendJson(res, 403, { ok: false, error: rejected })
+            return
+          }
           let input = {}
           try {
             const url = new URL(req.url || '/', 'http://local')
@@ -286,6 +374,11 @@ export function apply(ctx, config) {
         kind: 'exact',
         path: cfg.prefix + '/finish',
         handler: async (req, res) => {
+          const rejected = crossSiteReason(req)
+          if (rejected) {
+            sendJson(res, 403, { ok: false, error: rejected })
+            return
+          }
           let input = {}
           try {
             const url = new URL(req.url || '/', 'http://local')
@@ -319,6 +412,11 @@ export function apply(ctx, config) {
         kind: 'exact',
         path: cfg.prefix + '/clear',
         handler: (req, res) => {
+          const rejected = crossSiteReason(req)
+          if (rejected) {
+            sendJson(res, 403, { ok: false, error: rejected })
+            return
+          }
           tasks.clear()
           sendJson(res, 200, { ok: true })
         },
