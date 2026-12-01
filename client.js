@@ -29,7 +29,7 @@ window.__ModuleLoader__.load({
   flex-direction: column;
   gap: 2px;
   padding: 0;
-  width: 168px;
+  width: 208px;
   max-width: none;
   font-size: 12px;
   line-height: 1.2;
@@ -42,9 +42,9 @@ window.__ModuleLoader__.load({
   min-width: 0;
 }
 .dsh-tp-title {
-  flex: 0 0 56px;
+  flex: 0 0 96px;
   min-width: 0;
-  max-width: 56px;
+  max-width: 96px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
